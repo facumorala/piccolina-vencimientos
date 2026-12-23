@@ -140,7 +140,7 @@ def test_ya_marcado_a_mano_se_une_sin_pagar_de_nuevo(app, db):  # noqa: F811
     a = nuevo(db, 905938, pagado=True, fecha_pago=hoy_ar())
     nuevo(db, pagado=True, fecha_pago=date(2020, 1, 1))            # viejo: no se ofrece
     r = app.test_client().get("/api/vencimientos-abiertos", headers=LLAVE).get_json()["vencimientos"]
-    assert [(v["id"], v["pagado"]) for v in r] == [(a, True)]
+    assert [(v["id"], v["pagado"]) for v in r] == [(a, hoy_ar().isoformat())]
     for k in (dict(monto=910090.29), dict(monto=500, parcial=True)):
         assert mandar(app, vencimientos=[a], **k).status_code == 400
     assert mandar(app, vencimientos=[a], monto=910090.29, intereses=True).status_code == 200

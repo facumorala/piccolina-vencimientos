@@ -186,7 +186,7 @@ def vencimientos_abiertos():
             "id": v.id, "concepto": v.concepto, "categoria": v.categoria, "periodo": v.periodo_facturado,
             "debe": None if v.monto is None else float(pagos.debe(v)),
             "vence": v.fecha_vencimiento.isoformat() if v.fecha_vencimiento else None,
-            "pagado": bool(v.pagado),
+            "pagado": v.fecha_pago.isoformat() if v.pagado and v.fecha_pago else None,
             "es_cuota": v.plan_cuota_nro is not None,
         } for v in vs],
         "ops": [o for (o,) in ops],
