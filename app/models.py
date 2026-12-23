@@ -118,6 +118,12 @@ class Vencimiento(Base):
     comprobante_nombre = Column(String(255), nullable=True)
     comprobante_tipo = Column(String(100), nullable=True)   # mime: image/jpeg, application/pdf, etc.
 
+    # Pagos en partes y pagos de Mercado Pago (dic-2026, ver services/pagos.py).
+    # pago_de_id: este renglón es una PARTE ya pagada de ese otro vencimiento.
+    # pago_op: nº de operación de Mercado Pago, para no cargar dos veces el mismo pago.
+    pago_de_id = Column(Integer, nullable=True)
+    pago_op = Column(String(40), nullable=True)
+
     # Otros
     notas = Column(Text, nullable=True)
     creado_en = Column(DateTime, default=ahora_ar, nullable=False)
@@ -288,6 +294,9 @@ def _aplicar_migraciones_ligeras(engine):
         ("vencimientos", "comprobante_datos",  binario),
         ("vencimientos", "comprobante_nombre", "VARCHAR(255)"),
         ("vencimientos", "comprobante_tipo",   "VARCHAR(100)"),
+        # Pagos en partes y de Mercado Pago (23-dic-2026).
+        ("vencimientos", "pago_de_id", "INTEGER"),
+        ("vencimientos", "pago_op",    "VARCHAR(40)"),
         # Último acceso de cada usuario, para la pantalla de gestión (05-jul-2026).
         ("users", "last_login", "TIMESTAMP"),
         # Marca "ya avisado por el Portal" de la actividad (oct-2026).

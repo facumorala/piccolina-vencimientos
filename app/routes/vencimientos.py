@@ -25,6 +25,7 @@ from extensions import get_db, today_ar
 from models import Vencimiento, LogActividad, Ficha, CATEGORIAS
 from auth_helpers import login_required, current_user
 from nav_helpers import redirect_back
+from services import pagos
 from services.periodo import (
     construir_periodo, TIPOS_PERIODO, primer_dia, ultimo_dia,
     sumar_meses, MESES_ES, MESES_ES_ABR,
@@ -183,6 +184,7 @@ def repetir_mes_anterior():
 
     origenes = db.query(Vencimiento).filter(
         Vencimiento.plan_id.is_(None),
+        Vencimiento.pago_de_id.is_(None),       # las partes ya pagadas no se repiten
         Vencimiento.fecha_vencimiento >= primer_mes_ant,
         Vencimiento.fecha_vencimiento < primer_mes_actual,
     ).all()
@@ -304,7 +306,9 @@ def editar(vid):
         flash(f"Período inválido: {e}", "error")
         return redirect_back("vencimientos.list_view")
 
-    dup = _buscar_duplicado_periodo(db, nueva_categoria, nuevo_nombre, p_desde, p_hasta, excluir_id=v.id)
+    # Una parte pagada comparte período con su original: no es un duplicado.
+    dup = None if v.pago_de_id else _buscar_duplicado_periodo(
+        db, nueva_categoria, nuevo_nombre, p_desde, p_hasta, excluir_id=v.id)
     if dup is not None:
         flash(
             f"Ya hay otro vencimiento de «{nuevo_nombre}» ({nueva_categoria}) para el período "
@@ -342,7 +346,9 @@ def eliminar(vid):
         return redirect_back("vencimientos.list_view")
 
     concepto = v.concepto
-    db.delete(v)
+    # Borrar una parte pagada es deshacer ese pago: la plata vuelve al original.
+    if not v.pago_de_id or pagos.deshacer(db, v) is v:
+        db.delete(v)
     db.commit()
     _log_actividad(db, "eliminar", None, None, f"Eliminó: {concepto}")
     flash("Vencimiento eliminado.", "success")
@@ -360,20 +366,33 @@ def pagar(vid):
         flash("Vencimiento no encontrado.", "error")
         return redirect_back("vencimientos.list_view")
 
-    # Comprobante opcional (foto/PDF). Si falla la validación, no registra el pago.
-    ok, msg = _guardar_comprobante(v, request.files.get("comprobante"))
-    if not ok:
-        flash(msg, "error")
+    # Importe vacío = se pagó entero. Si es menos, el resto queda pendiente.
+    texto = (request.form.get("monto_pagado") or "").strip()
+    monto = _parse_decimal(texto)
+    if texto and monto is None:
+        flash("No entendí el importe pagado. No se registró nada.", "error")
+        return redirect_back("vencimientos.list_view")
+    try:
+        parte = pagos.registrar(
+            db, v, _parse_date(request.form.get("fecha_pago")) or today_ar(),
+            request.form.get("metodo_pago") or None, monto=monto, parcial=True,
+            intereses=request.form.get("con_intereses") == "1")
+    except ValueError as e:
+        db.rollback()
+        flash(f"No se registró el pago. {e}", "error")
         return redirect_back("vencimientos.list_view")
 
-    v.pagado = True
-    v.fecha_pago = _parse_date(request.form.get("fecha_pago")) or today_ar()
-    v.metodo_pago = request.form.get("metodo_pago") or None
-    # Pagarlo también lo confirma como cargado a mano.
-    v.es_repeticion = False
+    # Comprobante opcional (foto/PDF). Si falla la validación, no registra el pago.
+    ok, msg = _guardar_comprobante(parte, request.files.get("comprobante"))
+    if not ok:
+        db.rollback()
+        flash(msg, "error")
+        return redirect_back("vencimientos.list_view")
     db.commit()
-    _log_actividad(db, "pagar", v.id, None, f"Marcó pagado: {v.concepto} — {_monto_para_log(v.monto)}")
-    flash("Pago registrado." + (" Comprobante adjuntado." if v.comprobante_datos else ""), "success")
+    _log_actividad(db, "pagar", parte.id, None, f"Marcó pagado: {parte.concepto} — {_monto_para_log(parte.monto)}")
+    flash("Pago registrado."
+          + (f" De «{v.concepto}» faltan {pagos.plata(pagos.debe(v))}." if parte is not v else "")
+          + (" Comprobante adjuntado." if parte.comprobante_datos else ""), "success")
     return redirect_back("vencimientos.list_view")
 
 
@@ -469,9 +488,7 @@ def eliminar_pago(vid):
     db = get_db()
     v = db.get(Vencimiento, vid)
     if v:
-        v.pagado = False
-        v.fecha_pago = None
-        v.metodo_pago = None
+        v = pagos.deshacer(db, v)
         db.commit()
         _log_actividad(db, "eliminar_pago", v.id, None, f"Desmarcó pago: {v.concepto}")
         flash("Pago eliminado.", "success")
@@ -575,6 +592,7 @@ def _buscar_duplicado_periodo(db, categoria, tipo, p_desde, p_hasta, excluir_id=
         Vencimiento.periodo_desde == p_desde,
         Vencimiento.periodo_hasta == p_hasta,
         Vencimiento.plan_cuota_nro.is_(None),
+        Vencimiento.pago_de_id.is_(None),
     )
     if excluir_id is not None:
         q = q.filter(Vencimiento.id != excluir_id)

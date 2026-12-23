@@ -211,6 +211,8 @@
     <p class="pt-8" style="color: var(--ink-3);">No hay vencimientos con estos filtros.</p>
   {% else %}
     <section class="pt-8">
+      {# En el celular la tabla se desliza sola, sin estirar la página #}
+      <div style="overflow-x: auto;">
       <table class="tbl">
         <thead>
           <tr>
@@ -297,7 +299,7 @@
                               onclick='abrirPopoverEditarPago({{ v.id }})'>Editar pago</button>
                     {% else %}
                       <button class="btn btn-primary" style="padding: 5px 14px; font-size: 11px;"
-                              onclick='abrirPopoverPagar({{ v.id }}, "{{ v.concepto|replace("\"", "")|e }}")'>Pagar</button>
+                              onclick='abrirPopoverPagar({{ v.id }}, "{{ v.concepto|replace("\"", "")|e }}", "{{ ((v.monto + (v.monto_intereses or 0)) | money) if v.monto is not none else "" }}")'>Pagar</button>
                       {% if not v.monto_intereses %}
                         <button class="btn-link" style="display: block; margin: 4px 0 0 auto; font-size: 10.5px; color: #B85C00;"
                                 onclick='abrirIntereses({{ v.id }}, "{{ v.concepto|replace("\"", "")|e }}", "", "");'
@@ -311,6 +313,7 @@
           {% endfor %}
         </tbody>
       </table>
+      </div>
     </section>
   {% endif %}
 
@@ -469,6 +472,16 @@
           <option value="debito_automatico">Débito automático</option>
           <option value="tarjeta">Tarjeta</option>
         </select>
+
+        <label>Importe pagado</label>
+        <input class="input-box" name="monto_pagado" type="number" step="0.01" min="0.01" inputmode="decimal" placeholder="Vacío = se pagó entero">
+        <p class="text-[11px] mt-1" style="color: var(--ink-3);">
+          <span id="modal-pagar-debe"></span>Si pagaste solo una parte, poné cuánto: el resto queda pendiente.
+        </p>
+        <label style="display: flex; gap: 8px; align-items: center; margin-top: 8px; text-transform: none; font-size: 13px; letter-spacing: 0;">
+          <input type="checkbox" name="con_intereses" value="1" style="width: 18px; height: 18px;">
+          <span>Pagué de más: la diferencia son intereses</span>
+        </label>
 
         <label>Comprobante (foto o PDF) — opcional</label>
         <input class="input-box" name="comprobante" type="file" accept="image/*,application/pdf">
@@ -938,11 +951,12 @@
     }
 
     // ── Modal: pagar ───────────────────────────────────────────────────
-    function abrirPopoverPagar(vid, concepto) {
+    function abrirPopoverPagar(vid, concepto, debe) {
       const form = document.getElementById('form-pagar');
       form.reset();
       form.action = `/vencimientos/${vid}/pagar`;
       document.getElementById('modal-pagar-titulo').textContent = 'Pagar: ' + concepto;
+      document.getElementById('modal-pagar-debe').textContent = debe ? 'Se deben ' + debe + '. ' : '';
       abrirModal('modal-pagar');
     }
 

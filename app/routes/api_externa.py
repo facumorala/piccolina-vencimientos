@@ -4,18 +4,21 @@ Endpoints de API para integraciones externas (otros dashboards de Piccolina).
 Protegidos con un token compartido (header `X-API-Token`) que se setea
 en Railway tanto en COMPRAS como acá. Sin sesión Flask, sin login web.
 
-Hoy el único caller es el OCR de mail de COMPRAS: cuando llega una factura
+Lo usa COMPRAS para dos cosas. La segunda (dic-2026) son los pagos de Mercado
+Pago: pide los vencimientos sin pagar y registra cuál canceló cada pago. La
+primera es el OCR de mail: cuando llega una factura
 de un proveedor de servicios en la whitelist (Verisure, Bistrosoft, etc.),
 en vez de crear borrador de compra la deriva acá.
 """
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, jsonify, request
 
-from extensions import get_db
+from extensions import get_db, today_ar
 from models import Vencimiento, CATEGORIAS
+from services import pagos
 
 bp = Blueprint("api_externa", __name__)
 
@@ -152,3 +155,88 @@ def vencimiento_desde_compras():
     db.commit()
 
     return jsonify({"status": "creado", "id": v.id}), 201
+
+
+# ─── Pagos de Mercado Pago (control diario de COMPRAS) ────────────────────────
+
+DIAS_ADELANTE = 60      # hasta cuándo se ofrecen los que todavía no vencieron
+
+
+@bp.route("/vencimientos-abiertos", methods=["GET"])
+def vencimientos_abiertos():
+    """
+    Lo que falta pagar (vencido y próximos 60 días) y los nº de operación de
+    Mercado Pago ya registrados. Lo cubierto por un plan no va: se paga por cuotas.
+    """
+    if not _autorizar():
+        return jsonify({"error": "no autorizado"}), 401
+    db = get_db()
+    vs = db.query(Vencimiento).filter(
+        Vencimiento.pagado.is_(False),
+        Vencimiento.plan_id.is_(None) | Vencimiento.plan_cuota_nro.isnot(None),
+        Vencimiento.fecha_vencimiento.is_(None)
+        | (Vencimiento.fecha_vencimiento <= today_ar() + timedelta(days=DIAS_ADELANTE)),
+    ).order_by(Vencimiento.fecha_vencimiento.asc().nullslast(), Vencimiento.id).all()
+    ops = db.query(Vencimiento.pago_op).filter(Vencimiento.pago_op.isnot(None)).distinct().all()
+    return jsonify({
+        "vencimientos": [{
+            "id": v.id, "concepto": v.concepto, "categoria": v.categoria, "periodo": v.periodo_facturado,
+            "debe": None if v.monto is None else float(pagos.debe(v)),
+            "vence": v.fecha_vencimiento.isoformat() if v.fecha_vencimiento else None,
+            "es_cuota": v.plan_cuota_nro is not None,
+        } for v in vs],
+        "ops": [o for (o,) in ops],
+    })
+
+
+@bp.route("/pago-desde-compras", methods=["POST"])
+def pago_desde_compras():
+    """
+    Registra qué vencimientos canceló un pago de Mercado Pago.
+
+    Body: {"op": "1954…", "fecha": "2026-12-21", "monto": 910090.29, "vencimientos": [461],
+           "parcial": false, "intereses": true, "ensayo": false}
+    200 {"status": "registrado" | "ya estaba", "pagos": [{id, concepto, categoria, monto, falta}]}
+    400 {"error": "..."}: no cierra; no se guardó nada. Repetir el mismo `op` no duplica.
+    """
+    if not _autorizar():
+        return jsonify({"error": "no autorizado"}), 401
+    d = request.get_json(silent=True) or {}
+    op, fecha, monto = str(d.get("op") or "").strip()[:40], _parse_date(d.get("fecha")), _parse_decimal(d.get("monto"))
+    ids = d.get("vencimientos")
+    if not op or not fecha or not monto or monto <= 0 or not isinstance(ids, list) or not ids \
+            or not all(type(i) is int for i in ids) or len(set(ids)) != len(ids):
+        return jsonify({"error": "faltan datos del pago"}), 400
+
+    def ficha(v, falta=0):
+        return {"id": v.id, "concepto": v.concepto, "categoria": v.categoria,
+                "monto": float(pagos.debe(v) or 0), "falta": float(falta or 0)}
+
+    db = get_db()
+    ya = db.query(Vencimiento).filter(Vencimiento.pago_op == op).order_by(Vencimiento.id).all()
+    if ya:
+        return jsonify({"status": "ya estaba", "pagos": [ficha(v) for v in ya]})
+    # Se traban los renglones: dos toques seguidos no pagan dos veces.
+    vs = db.query(Vencimiento).filter(Vencimiento.id.in_(ids)).order_by(Vencimiento.id).with_for_update().all()
+    try:
+        if len(vs) != len(ids):
+            raise ValueError("Alguno de esos vencimientos ya no existe. Volvé a abrir la pantalla.")
+        if len(vs) == 1:
+            hechos = [pagos.registrar(db, vs[0], fecha, "transfer", monto=monto, op=op,
+                                      parcial=bool(d.get("parcial")), intereses=bool(d.get("intereses")))]
+        else:
+            if any(v.monto is None for v in vs):
+                raise ValueError("Hay uno sin importe: cargale primero el importe en Vencimientos.")
+            total = sum(pagos.debe(v) for v in vs)
+            if abs(total - monto) > pagos.TOLERANCIA:
+                raise ValueError(f"No cierra: el pago es de {pagos.plata(monto)} y esos vencimientos suman {pagos.plata(total)}.")
+            hechos = [pagos.registrar(db, v, fecha, "transfer", op=op) for v in vs]
+    except ValueError as e:
+        db.rollback()
+        return jsonify({"error": str(e)}), 400
+    salida = [ficha(h, pagos.debe(vs[0]) if h is not vs[0] and len(vs) == 1 else 0) for h in hechos]
+    if d.get("ensayo"):
+        db.rollback()
+    else:
+        db.commit()
+    return jsonify({"status": "registrado", "pagos": salida})
