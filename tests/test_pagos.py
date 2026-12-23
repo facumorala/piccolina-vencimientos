@@ -7,9 +7,9 @@ from decimal import Decimal as D
 
 import pytest
 
-import extensions
+from tests.test_bandeja_avisos import _cliente, app, gente  # noqa: F401  (primero: prepara la base temporal)
+import extensions  # noqa: I001
 from models import Vencimiento
-from tests.test_bandeja_avisos import _cliente, app, gente  # noqa: F401
 
 LLAVE = {"X-API-Token": "llave-de-prueba"}
 
@@ -133,6 +133,21 @@ def test_desde_compras_no_cierra_o_ensayo(app, db):  # noqa: F811
     assert not any(x.pagado for x in todos(db))
     assert len(mandar(app, monto=1500, vencimientos=[a, b]).get_json()["pagos"]) == 2
     assert all(x.pagado and x.pago_op == "111222" for x in todos(db))
+
+
+def test_ya_marcado_a_mano_se_une_sin_pagar_de_nuevo(app, db):  # noqa: F811
+    from tiempo import hoy_ar
+    a = nuevo(db, 905938, pagado=True, fecha_pago=hoy_ar())
+    nuevo(db, pagado=True, fecha_pago=date(2020, 1, 1))            # viejo: no se ofrece
+    r = app.test_client().get("/api/vencimientos-abiertos", headers=LLAVE).get_json()["vencimientos"]
+    assert [(v["id"], v["pagado"]) for v in r] == [(a, True)]
+    for k in (dict(monto=910090.29), dict(monto=500, parcial=True)):
+        assert mandar(app, vencimientos=[a], **k).status_code == 400
+    assert mandar(app, vencimientos=[a], monto=910090.29, intereses=True).status_code == 200
+    v = next(x for x in todos(db) if x.id == a)
+    assert v.monto == 905938 and v.monto_intereses == D("4152.29") and v.fecha_pago == date(2026, 12, 20) and v.pago_op == "111222"
+    assert len(todos(db)) == 2
+    assert mandar(app, op="333", vencimientos=[a], monto=910090.29).status_code == 400      # ya es de otra operación
 
 
 def test_sin_importe_vale_lo_pagado(app, db):  # noqa: F811

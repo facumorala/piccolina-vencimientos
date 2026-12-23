@@ -79,6 +79,26 @@ def registrar(db, v, fecha, metodo, monto=None, op=None, parcial=False, interese
     return parte
 
 
+def enlazar(v, fecha, monto, op, intereses=False):
+    """
+    `v` ya se había marcado pagado a mano: se le anota qué operación de Mercado Pago fue
+    y la fecha real. No se paga de nuevo.
+    """
+    if v.pago_op:
+        raise ValueError(f"«{v.concepto}» ya está unido a otro pago de Mercado Pago.")
+    total = debe(v)
+    if total is None:
+        v.monto = total = monto
+    dif = monto - total
+    if dif > TOLERANCIA and intereses:
+        v.monto_intereses = (v.monto_intereses or 0) + dif
+    elif abs(dif) > TOLERANCIA:
+        raise ValueError(f"«{v.concepto}» figura pagado por {plata(total)} y este pago es de {plata(monto)}."
+                         + (f" Si los {plata(dif)} de más son intereses, hay que marcarlo." if dif > 0 else ""))
+    v.fecha_pago, v.metodo_pago, v.pago_op = fecha, v.metodo_pago or "transfer", op
+    return v
+
+
 def deshacer(db, v):
     """
     Deshace el pago. Si era una parte, la plata vuelve al vencimiento original y la

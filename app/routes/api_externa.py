@@ -160,19 +160,22 @@ def vencimiento_desde_compras():
 # ─── Pagos de Mercado Pago (control diario de COMPRAS) ────────────────────────
 
 DIAS_ADELANTE = 60      # hasta cuándo se ofrecen los que todavía no vencieron
+DIAS_PAGADOS = 45       # hasta cuándo se ofrecen los que ya se marcaron pagados a mano
 
 
 @bp.route("/vencimientos-abiertos", methods=["GET"])
 def vencimientos_abiertos():
     """
     Lo que falta pagar (vencido y próximos 60 días) y los nº de operación de
-    Mercado Pago ya registrados. Lo cubierto por un plan no va: se paga por cuotas.
+    Mercado Pago ya registrados. También los marcados pagados a mano hace poco, sin
+    operación, para unirlos con su pago. Lo cubierto por un plan no va: se paga por cuotas.
     """
     if not _autorizar():
         return jsonify({"error": "no autorizado"}), 401
     db = get_db()
     vs = db.query(Vencimiento).filter(
-        Vencimiento.pagado.is_(False),
+        Vencimiento.pagado.is_(False)
+        | (Vencimiento.pago_op.is_(None) & (Vencimiento.fecha_pago >= today_ar() - timedelta(days=DIAS_PAGADOS))),
         Vencimiento.plan_id.is_(None) | Vencimiento.plan_cuota_nro.isnot(None),
         Vencimiento.fecha_vencimiento.is_(None)
         | (Vencimiento.fecha_vencimiento <= today_ar() + timedelta(days=DIAS_ADELANTE)),
@@ -183,6 +186,7 @@ def vencimientos_abiertos():
             "id": v.id, "concepto": v.concepto, "categoria": v.categoria, "periodo": v.periodo_facturado,
             "debe": None if v.monto is None else float(pagos.debe(v)),
             "vence": v.fecha_vencimiento.isoformat() if v.fecha_vencimiento else None,
+            "pagado": bool(v.pagado),
             "es_cuota": v.plan_cuota_nro is not None,
         } for v in vs],
         "ops": [o for (o,) in ops],
@@ -221,7 +225,9 @@ def pago_desde_compras():
     try:
         if len(vs) != len(ids):
             raise ValueError("Alguno de esos vencimientos ya no existe. Volvé a abrir la pantalla.")
-        if len(vs) == 1:
+        if len(vs) == 1 and vs[0].pagado:
+            hechos = [pagos.enlazar(vs[0], fecha, monto, op, intereses=bool(d.get("intereses")))]
+        elif len(vs) == 1:
             hechos = [pagos.registrar(db, vs[0], fecha, "transfer", monto=monto, op=op,
                                       parcial=bool(d.get("parcial")), intereses=bool(d.get("intereses")))]
         else:
@@ -230,7 +236,8 @@ def pago_desde_compras():
             total = sum(pagos.debe(v) for v in vs)
             if abs(total - monto) > pagos.TOLERANCIA:
                 raise ValueError(f"No cierra: el pago es de {pagos.plata(monto)} y esos vencimientos suman {pagos.plata(total)}.")
-            hechos = [pagos.registrar(db, v, fecha, "transfer", op=op) for v in vs]
+            hechos = [pagos.enlazar(v, fecha, pagos.debe(v), op) if v.pagado
+                      else pagos.registrar(db, v, fecha, "transfer", op=op) for v in vs]
     except ValueError as e:
         db.rollback()
         return jsonify({"error": str(e)}), 400
